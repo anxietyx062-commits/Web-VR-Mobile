@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#05060d">
+<title>Hand Tracking VR</title>
+<style>
+  html,body{margin:0;height:100%;background:#05060d;overflow:hidden;touch-action:none;font-family:system-ui,sans-serif;color:#e8ecff}
+  canvas#gl{position:fixed;inset:0;width:100%;height:100%;display:block}
+  #divider{position:fixed;top:0;bottom:0;left:50%;width:2px;background:#000;display:none;z-index:2}
+  #start{position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:radial-gradient(circle at 50% 30%,#1a2250,#05060d 70%);text-align:center;padding:24px}
+  #start h1{margin:0;font-size:28px;letter-spacing:.5px}
+  #start p{margin:0;max-width:520px;opacity:.8;line-height:1.45;font-size:15px}
+  button{font:inherit;color:#fff;background:#3b5bff;border:0;border-radius:12px;padding:12px 20px;font-weight:600}
+  button.sec{background:#1d2347;border:1px solid #3a4590}
+  #menu{position:fixed;top:max(10px,env(safe-area-inset-top));left:10px;right:10px;z-index:5;display:none;gap:8px;flex-wrap:wrap;justify-content:center}
+  #menu button{padding:9px 14px;font-size:14px}
+  #pv{position:fixed;right:10px;bottom:10px;width:160px;border-radius:10px;border:1px solid #3a4590;z-index:4;display:none;background:#000}
+  #msg{color:#ffb4b4;min-height:20px;font-size:14px}
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="divider"></div>
+<video id="video" playsinline muted autoplay style="display:none"></video>
+<canvas id="pv" width="320" height="240"></canvas>
+
+<div id="start">
+  <h1>🖐️ Hand Tracking VR</h1>
+  <p>Giroscópio + câmera traseira. Suas mãos viram um modelo 3D com os 21 pontos de cada mão, com reconhecimento de gestos. Faça o gesto de <b>pinça</b> (polegar + indicador) para pegar os cubos.</p>
+  <p style="font-size:13px;opacity:.6">Use o celular deitado (paisagem), num óculos VR tipo Cardboard, com a câmera traseira livre.</p>
+  <button id="go">Iniciar</button>
+  <div id="msg"></div>
+</div>
+
+<div id="menu">
+  <button class="sec" id="bVR">Modo VR: ligar</button>
+  <button class="sec" id="bPrev">Prévia da câmera</button>
+  <button class="sec" id="bCam">Trocar câmera</button>
+  <button class="sec" id="bRec">Recentralizar</button>
+  <button class="sec" id="bFull">Tela cheia</button>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+window.addEventListener('error', e => { const m = document.getElementById('msg'); if (m) m.textContent = 'Erro: ' + e.message; });
+window.addEventListener('unhandledrejection', e => { const m = document.getElementById('msg'); if (m) m.textContent = 'Erro: ' + (e.reason && e.reason.message || e.reason); });
+</script>
+<script>
+(() => {
+const $ = id => document.getElementById(id);
+const HFOV = 65 * Math.PI / 180;           // campo de visão horizontal estimado da câmera
+const HAND_REAL = 0.09;                    // distância real pulso -> base do dedo médio (m)
+const FOCAL = 0.5 / Math.tan(HFOV / 2);    // foco em unidades de largura da imagem
+const IPD = 0.064;
+
+// ---------- Cena ----------
+const renderer = new THREE.WebGLRenderer({canvas: $('gl'), antialias: true});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x070a1c);
+scene.fog = new THREE.Fog(0x070a1c, 4, 18);
+scene.add(new THREE.HemisphereLight(0xaabbff, 0x202040, 1.0));
+const sun = new THREE.DirectionalLight(0xffffff, 0.9); sun.position.set(2, 4, 1); scene.add(sun);
+
+const floor = new THREE.GridHelper(30, 60, 0x4a5cff, 0x1a2260); floor.position.y = -1.5; scene.add(floor);
+const stars = new THREE.Points(
+  new THREE.BufferGeometry().setFromPoints(Array.from({length: 500}, () => {
+    const u = Math.random() * 2 - 1, t = Math.random() * Math.PI * 2, r = Math.sqrt(1 - u * u), R = 30 + Math.random() * 10; return new THREE.Vector3(r * Math.cos(t) * R, u * R, r * Math.sin(t) * R);
+  })),
+  new THREE.PointsMaterial({color: 0xffffff, size: 0.12, fog: false}));
+scene.add(stars);
+
+// Rig = "cabeça" (recebe o giroscópio). Câmeras e mãos ficam dentro dele.
+const rig = new THREE.Group(); scene.add(rig);
+const cam = new THREE.PerspectiveCamera(75, 1, 0.02, 100);
+const camL = new THREE.PerspectiveCamera(80, 1, 0.02, 100);
+const camR = new THREE.PerspectiveCamera(80, 1, 0.02, 100);
+camL.position.x = -IPD / 2; camR.position.x = IPD / 2;
+rig.add(cam, camL, camR);
+
+// Cubos para pegar (ao redor, ao alcance das mãos)
+const cubes = [];
+for (let i = 0; i < 10; i++) {
+  const a = (i / 10) * Math.PI * 2, r = 0.45 + (i % 3) * 0.08;
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(0.08, 0.08, 0.08),
+    new THREE.MeshStandardMaterial({color: new THREE.Color().setHSL(i / 10, 0.7, 0.55), emissive: 0x000000, roughness: .4}));
+  m.position.set(Math.sin(a) * r, ((i % 4) - 1.5) * 0.09, -Math.cos(a) * r);
+  m.userData.grab = null; scene.add(m); cubes.push(m);
+}
+
+// HUD 3D (visível nos dois olhos)
+const hudC = document.createElement('canvas'); hudC.width = 512; hudC.height = 128;
+const hudT = new THREE.CanvasTexture(hudC);
+const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 0.09),
+  new THREE.MeshBasicMaterial({map: hudT, transparent: true, depthTest: false, fog: false}));
+hud.position.set(0, -0.2, -0.7); hud.renderOrder = 999; rig.add(hud);
+let hudText = '';
+function setHud(t) {
+  if (t === hudText) return; hudText = t;
+  const c = hudC.getContext('2d'); c.clearRect(0, 0, 512, 128);
+  c.fillStyle = 'rgba(10,14,40,.65)'; c.fillRect(0, 0, 512, 128);
+  c.fillStyle = '#fff'; c.font = 'bold 34px system-ui'; c.textAlign = 'center';
+  const lines = t.split('\n'); lines.forEach((l, i) => c.fillText(l, 256, 52 + (i - (lines.length - 1) / 2) * 42));
+  hudT.needsUpdate = true;
+}
+setHud('Mostre suas mãos');
+
+// ---------- Mãos digitais ----------
+const CONN = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[17,18],[18,19],[19,20],[0,17]];
+const TIPS = [4, 8, 12, 16, 20];
+const jointGeo = new THREE.SphereGeometry(1, 10, 8), boneGeo = new THREE.CylinderGeometry(1, 1, 1, 6);
+function makeHand(color) {
+  const g = new THREE.Group(), mat = new THREE.MeshStandardMaterial({color, emissive: color, emissiveIntensity: .35, roughness: .5});
+  const tipMat = new THREE.MeshStandardMaterial({color: 0xffffff, emissive: 0xffffff, emissiveIntensity: .5});
+  const joints = [], bones = [], pts = [];
+  for (let i = 0; i < 21; i++) {
+    const tip = TIPS.includes(i), j = new THREE.Mesh(jointGeo, tip ? tipMat : mat);
+    j.scale.setScalar(tip ? 0.0095 : 0.0075); g.add(j); joints.push(j); pts.push(new THREE.Vector3());
+  }
+  CONN.forEach(() => { const b = new THREE.Mesh(boneGeo, mat); b.scale.set(0.0038, 1, 0.0038); g.add(b); bones.push(b); });
+  g.visible = false; rig.add(g);
+  return {g, joints, bones, pts, seen: false, pinching: false, grabbed: null, gesture: '', world: new THREE.Vector3()};
+}
+const hands = [makeHand(0x4de1ff), makeHand(0xff7ad9)];
+const UP = new THREE.Vector3(0, 1, 0), tmp = new THREE.Vector3();
+
+// ---------- Gestos ----------
+const d3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, (a.z - b.z));
+function analyze(lm, aspect) {
+  // coordenadas em "largura da imagem" para distâncias consistentes
+  const P = lm.map(p => ({x: p.x, y: p.y * aspect, z: p.z}));
+  const size = d3(P[0], P[9]);
+  const ext = (tip, pip) => d3(P[tip], P[0]) > d3(P[pip], P[0]) * 1.12;
+  const f = {index: ext(8, 6), middle: ext(12, 10), ring: ext(16, 14), pinky: ext(20, 18)};
+  const thumb = d3(P[4], P[17]) > d3(P[3], P[17]) * 1.05 && d3(P[4], P[5]) > size * 0.45;
+  const pinchRatio = d3(P[4], P[8]) / size;
+  const n = f.index + f.middle + f.ring + f.pinky;
+  let g = 'Mão detectada';
+  if (pinchRatio < 0.32) g = '🤏 Pinça';
+  else if (n === 4 && thumb) g = '🖐️ Mão aberta';
+  else if (n === 0 && !thumb) g = '✊ Punho';
+  else if (n === 0 && thumb) g = '👍 Joinha';
+  else if (f.index && !f.middle && !f.ring && !f.pinky) g = '☝️ Apontando';
+  else if (f.index && f.middle && !f.ring && !f.pinky) g = '✌️ Paz';
+  else if (f.index && f.pinky && !f.middle && !f.ring) g = '🤘 Rock';
+  else if (n === 3 && !f.pinky === false && f.index && f.middle && f.ring) g = '3 dedos';
+  return {gesture: g, pinch: pinchRatio < 0.32, fingers: {thumb, ...f}};
+}
+
+// ---------- Câmera + MediaPipe ----------
+const video = $('video'), pv = $('pv'), pctx = pv.getContext('2d');
+let facing = 'environment', stream = null, busy = false, running = false, showPrev = false;
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({video: {facingMode: {ideal: facing}, width: {ideal: 640}, height: {ideal: 480}}, audio: false});
+  video.srcObject = stream; await video.play();
+}
+let mp = null;
+function initHands() {
+  if (mp) return;
+  if (typeof Hands === 'undefined') throw new Error('o MediaPipe não carregou (sem internet ou bloqueado)');
+  mp = new Hands({locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${f}`});
+  mp.setOptions({maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.6, minTrackingConfidence: 0.5});
+  mp.onResults(onResults);
+}
+
+let lastSeen = [0, 0];
+function onResults(res) {
+  const vw = video.videoWidth || 640, vh = video.videoHeight || 480, aspect = vh / vw;
+  if (showPrev) {
+    pctx.drawImage(video, 0, 0, pv.width, pv.height);
+    (res.multiHandLandmarks || []).forEach(lm => lm.forEach(p => { pctx.fillStyle = '#4de1ff'; pctx.fillRect(p.x * pv.width - 2, p.y * pv.height - 2, 4, 4); }));
+  }
+  const list = res.multiHandLandmarks || [], now = performance.now();
+  list.forEach((lm, i) => {
+    if (i > 1) return;
+    const h = hands[i], mir = facing === 'user';
+    const a = analyze(lm, aspect);
+    // profundidade a partir do tamanho aparente da mão
+    const s = Math.hypot(lm[0].x - lm[9].x, (lm[0].y - lm[9].y) * aspect);
+    const depth = THREE.MathUtils.clamp(HAND_REAL * FOCAL / Math.max(s, 0.02), 0.15, 0.8);
+    const k = depth / FOCAL;
+    lm.forEach((p, j) => {
+      const nx = mir ? 1 - p.x : p.x;
+      const t = tmp.set((nx - 0.5) * k, -(p.y - 0.5) * aspect * k, -(depth + p.z * k));
+      h.pts[j].lerp(t, h.seen ? 0.55 : 1);
+    });
+    h.seen = true; lastSeen[i] = now; h.gesture = a.gesture; h.pinch = a.pinch;
+    h.g.visible = true;
+  });
+  hands.forEach((h, i) => { if (now - lastSeen[i] > 250) { h.seen = false; h.g.visible = false; h.pinch = false; } });
+}
+async function detectLoop() {
+  if (!running) return;
+  if (video.readyState >= 2 && !busy) { busy = true; try { await mp.send({image: video}); } catch (e) {} busy = false; }
+  requestAnimationFrame(detectLoop);
+}
+
+// ---------- Giroscópio ----------
+let hasGyro = false, devQ = new THREE.Quaternion(), yawOff = 0, dragYaw = 0, dragPitch = 0;
+const zAxis = new THREE.Vector3(0, 0, 1), q1 = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2), q0 = new THREE.Quaternion(), eu = new THREE.Euler();
+function onOrient(e) {
+  if (e.alpha == null) return; hasGyro = true;
+  const o = (screen.orientation ? screen.orientation.angle : window.orientation || 0) * Math.PI / 180;
+  eu.set(THREE.MathUtils.degToRad(e.beta), THREE.MathUtils.degToRad(e.alpha), -THREE.MathUtils.degToRad(e.gamma), 'YXZ');
+  devQ.setFromEuler(eu).multiply(q1).multiply(q0.setFromAxisAngle(zAxis, -o));
+}
+async function startGyro() {
+  try { if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) await DeviceOrientationEvent.requestPermission(); } catch (e) {}
+  window.addEventListener('deviceorientationabsolute', onOrient, true);
+  window.addEventListener('deviceorientation', e => { if (!hasGyro || !('ondeviceorientationabsolute' in window)) onOrient(e); }, true);
+}
+function recenter() { const e = new THREE.Euler().setFromQuaternion(devQ, 'YXZ'); yawOff = -e.y; dragYaw = 0; dragPitch = 0; }
+// Arrastar para olhar (fallback sem giroscópio)
+let drag = null;
+$('gl').addEventListener('pointerdown', e => { drag = [e.clientX, e.clientY]; });
+addEventListener('pointerup', () => drag = null);
+addEventListener('pointermove', e => { if (!drag || hasGyro) return; dragYaw -= (e.clientX - drag[0]) * 0.005; dragPitch = THREE.MathUtils.clamp(dragPitch - (e.clientY - drag[1]) * 0.005, -1.4, 1.4); drag = [e.clientX, e.clientY]; });
+
+// ---------- Interação (pegar cubos com a pinça) ----------
+function interact() {
+  rig.updateMatrixWorld(true);
+  hands.forEach(h => {
+    if (!h.seen) { if (h.grabbed) { h.grabbed.userData.grab = null; h.grabbed = null; } return; }
+    const pt = h.pts[4].clone().add(h.pts[8]).multiplyScalar(0.5);
+    rig.localToWorld(h.world.copy(pt));
+    if (h.pinch) {
+      if (!h.grabbed) {
+        let best = null, bd = 0.1;
+        cubes.forEach(c => { const d = c.position.distanceTo(h.world); if (!c.userData.grab && d < bd) { bd = d; best = c; } });
+        if (best) { h.grabbed = best; best.userData.grab = h; }
+      }
+      if (h.grabbed) h.grabbed.position.lerp(h.world, 0.6);
+    } else if (h.grabbed) { h.grabbed.userData.grab = null; h.grabbed = null; }
+  });
+  cubes.forEach(c => {
+    const near = hands.some(h => h.seen && c.position.distanceTo(h.world) < 0.1);
+    c.material.emissive.setHex(c.userData.grab ? 0x888888 : near ? 0x333333 : 0x000000);
+    if (!c.userData.grab) c.rotation.y += 0.01;
+  });
+}
+
+// ---------- Atualiza o modelo da mão ----------
+function updateHands() {
+  hands.forEach(h => {
+    if (!h.g.visible) return;
+    h.pts.forEach((p, i) => h.joints[i].position.copy(p));
+    CONN.forEach(([a, b], i) => {
+      const A = h.pts[a], B = h.pts[b], bone = h.bones[i];
+      bone.position.copy(A).add(B).multiplyScalar(0.5);
+      tmp.copy(B).sub(A); const len = tmp.length(); bone.scale.y = len;
+      bone.quaternion.setFromUnitVectors(UP, tmp.normalize());
+    });
+  });
+  const txt = hands.filter(h => h.seen).map(h => h.gesture).join('   ');
+  setHud(txt || 'Mostre suas mãos');
+}
+
+// ---------- Render ----------
+let vrMode = false;
+function resize() { renderer.setSize(innerWidth, innerHeight, false); }
+addEventListener('resize', resize); resize();
+const yawQ = new THREE.Quaternion(), pitchQ = new THREE.Quaternion(), Y = new THREE.Vector3(0, 1, 0), X = new THREE.Vector3(1, 0, 0);
+function frame() {
+  requestAnimationFrame(frame);
+  yawQ.setFromAxisAngle(Y, yawOff + dragYaw);
+  rig.quaternion.copy(yawQ);
+  if (hasGyro) rig.quaternion.multiply(devQ); else rig.quaternion.multiply(pitchQ.setFromAxisAngle(X, dragPitch));
+  updateHands(); interact();
+  const W = innerWidth, H = innerHeight;
+  renderer.setScissorTest(true);
+  if (vrMode) {
+    camL.aspect = camR.aspect = (W / 2) / H; camL.updateProjectionMatrix(); camR.updateProjectionMatrix();
+    renderer.setViewport(0, 0, W / 2, H); renderer.setScissor(0, 0, W / 2, H); renderer.render(scene, camL);
+    renderer.setViewport(W / 2, 0, W / 2, H); renderer.setScissor(W / 2, 0, W / 2, H); renderer.render(scene, camR);
+  } else {
+    cam.aspect = W / H; cam.updateProjectionMatrix();
+    renderer.setViewport(0, 0, W, H); renderer.setScissor(0, 0, W, H); renderer.render(scene, cam);
+  }
+}
+
+// ---------- UI ----------
+async function fullscreen() {
+  try { await document.documentElement.requestFullscreen(); } catch (e) {}
+  try { await screen.orientation.lock('landscape'); } catch (e) {}
+}
+$('go').onclick = async () => {
+  $('msg').textContent = 'Carregando câmera e modelo de mãos…';
+  try {
+    initHands(); fullscreen(); await startGyro(); await startCamera();
+    $('start').style.display = 'none'; $('menu').style.display = 'flex';
+    running = true; detectLoop(); recenter(); setTimeout(recenter, 600);
+  } catch (e) {
+    $('msg').textContent = 'Erro: ' + (e.message || e) + ' — é preciso abrir por HTTPS e permitir a câmera.';
+  }
+};
+$('bVR').onclick = () => {
+  vrMode = !vrMode; $('divider').style.display = vrMode ? 'block' : 'none';
+  $('bVR').textContent = 'Modo VR: ' + (vrMode ? 'desligar' : 'ligar');
+  if (vrMode) { $('menu').style.display = 'none'; } };
+$('gl').addEventListener('click', () => { if (vrMode) $('menu').style.display = $('menu').style.display === 'none' ? 'flex' : 'none'; });
+$('bPrev').onclick = () => { showPrev = !showPrev; pv.style.display = showPrev ? 'block' : 'none'; };
+$('bCam').onclick = async () => { facing = facing === 'environment' ? 'user' : 'environment'; await startCamera(); };
+$('bRec').onclick = recenter;
+$('bFull').onclick = fullscreen;
+frame();
+})();
+</script>
+</body>
+</html>
